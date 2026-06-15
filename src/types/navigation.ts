@@ -1,0 +1,43 @@
+export type MainTabParamList = {
+  LORA: undefined;
+  POSITION: undefined;
+  GENERAL: undefined;
+  DEVICE: undefined;
+};
+
+export type RootStackParamList = {
+  Options: undefined;
+  Scan: {proType: number; needCharging: boolean} | undefined;
+  MainTabs: undefined;
+  LoRaSettings: undefined;
+  LoRaApp: undefined;
+  Downlink: undefined;
+  GpsFix: undefined;
+  GpsPosition: undefined;
+  WifiPosition: undefined;
+  BleFix: undefined;
+  FilterCondition: {filterClass: 'A' | 'B'} | undefined;
+  BroadcastSettings: undefined;
+  OnOffSettings: undefined;
+  BleSettings: undefined;
+  DeviceInfo: undefined;
+  Update: undefined;
+  Selftest: undefined;
+  Debugger: {macAddress?: string} | undefined;
+  BatteryConsumption: undefined;
+  SynData: undefined;
+  Vibration: undefined;
+  ActiveState: undefined;
+  About: undefined;
+  DeviceMode: undefined;
+  PeriodicMode: undefined;
+  TimingMode: undefined;
+  MotionMode: undefined;
+  Auxiliary: undefined;
+  AxisSetting: undefined;
+  ManDown: undefined;
+  ActiveStateCount: undefined;
+  BroadcastContent: undefined;
+  IndicatorSettings: undefined;
+  LocalDataSync: undefined;
+};
