@@ -8,6 +8,7 @@ import {
   Characteristic,
   Subscription,
   State,
+  ScanMode,
 } from 'react-native-ble-plx';
 import {PermissionsAndroid, Platform} from 'react-native';
 import {
@@ -34,10 +35,23 @@ import {getConnectedMacAddress} from '../utils/bgSession';
 import {buildPasswordCommand} from './protocol/CommandBuilder';
 import {base64ToBytes, bytesToBase64, utf8Decode} from '../utils/base64';
 import {
+  extractAa02BytesFromScanPayload,
   extractBgServiceDataHex,
+  deviceHasBgAdvertisementSignature,
+  getBgDeviceDisplayName,
   getBgScanServiceFilter,
-  hasBgServiceData,
+  isBgReferenceRawLen,
+  isDefaultBgIBeaconDevice,
+  logBgScanDebug,
+  logBgScanOnce,
+  logBgScanSuccess,
+  mergeBleScanRecordBytes,
   parseBgServiceDataHex,
+  resetBgScanDebugState,
+  runBgScanReferenceSelfTest,
+  rawHasBgSignatureBytes,
+  scanRecordContainsAa02Marker,
+  shouldLogBgScanDevice,
 } from '../utils/bgScanAdvertisement';
 
 export const NOTIFICATIONS = {
@@ -228,6 +242,26 @@ class MKBGCentralManager {
   private needCharging = false;
   /** iOS 部分广播包 manufacturer 为空，缓存最近一次有效 content */
   private scanContentCache = new Map<string, string>();
+  /** Android：广播包与 scan response 分次回调时合并 AD */
+  private scanRecordCache = new Map<string, Uint8Array>();
+  /** scan response 中的 LW001-BG-XXXX */
+  private scanNameCache = new Map<string, string>();
+  /** Android：跨回调合并 serviceData（回应包 AA02） */
+  private scanServiceDataCache = new Map<string, Record<string, unknown>>();
+  /** 跨回调缓存 AA02 Service Data（Android scan response 可能晚于广播包） */
+  private scanAa02Cache = new Map<string, Uint8Array>();
+  /** 调试：扫描回调计数 */
+  private scanCallbackCount = 0;
+  private scanUniqueIds = new Set<string>();
+  private scanIBeaconCount = 0;
+  private scanLw001NameCount = 0;
+  private scanServiceDataCount = 0;
+  private scanAa02CachedCount = 0;
+  private scanAa02RawMarkerIds = new Set<string>();
+  private scanBgLikeCount = 0;
+  private scanMaxIncomingRawLen = 0;
+  private scanBgSignatureRawHits = 0;
+  private scanBgSignatureLoggedIds = new Set<string>();
 
   connectStatus: CentralConnectStatus = CentralConnectStatus.Unknown;
   delegate?: ScanDelegate;
@@ -433,18 +467,37 @@ class MKBGCentralManager {
   }
 
   async requestPermissions(): Promise<boolean> {
-    if (Platform.OS !== 'android') {
-      return true;
-    }
-    const granted = await PermissionsAndroid.requestMultiple([
-      PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
-      PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
-      PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
-    ]);
-    return Object.values(granted).every(
-      v => v === PermissionsAndroid.RESULTS.GRANTED,
-    );
+  if (Platform.OS !== 'android') {
+    return true;
   }
+  
+  // 方法3：使用类型声明
+  type AndroidPermission = typeof PermissionsAndroid.PERMISSIONS[keyof typeof PermissionsAndroid.PERMISSIONS];
+  
+  const permissions: AndroidPermission[] = [
+    PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
+    PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
+    PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
+  ];
+  
+  try {
+    const granted = await PermissionsAndroid.requestMultiple(permissions);
+    const allGranted = Object.values(granted).every(
+      v => v === PermissionsAndroid.RESULTS.GRANTED
+    );
+    
+    if (!allGranted) {
+      console.log('[BGScan] permission DENIED:', granted);
+    } else {
+      console.log('[BGScan] permission OK:', granted);
+    }
+    
+    return allGranted;
+  } catch (err) {
+    console.warn('[MKBGCentralManager] Permission request error:', err);
+    return false;
+  }
+}
 
   /** 等待蓝牙就绪（参考 MKBXPBDBleManager.state / onStateChange） */
   async ensureBluetoothReady(): Promise<boolean> {
@@ -477,45 +530,211 @@ class MKBGCentralManager {
   }
 
   async startScan(needCharging = false): Promise<void> {
-    this.needCharging = needCharging;
-    const permitted = await this.requestPermissions();
-    if (!permitted) {
-      return;
-    }
-    const ready = await this.ensureBluetoothReady();
-    if (!ready) {
-      return;
-    }
-    if (this.isScanning) {
-      this.manager.stopDeviceScan();
-    }
-    this.isScanning = true;
-    this.delegate?.mk_bg_startScan?.();
+  this.needCharging = needCharging;
+  resetBgScanDebugState();
+  this.scanCallbackCount = 0;
+  this.scanUniqueIds.clear();
+  this.scanIBeaconCount = 0;
+  this.scanLw001NameCount = 0;
+  this.scanServiceDataCount = 0;
+  this.scanAa02CachedCount = 0;
+  this.scanAa02RawMarkerIds.clear();
+  this.scanBgLikeCount = 0;
+  this.scanMaxIncomingRawLen = 0;
+  this.scanBgSignatureRawHits = 0;
+  this.scanBgSignatureLoggedIds.clear();
+  console.log('[BGScan] startScan needCharging=', needCharging);
+  runBgScanReferenceSelfTest();
 
-    // 对齐 MKBGCentralManager.m startScan → scanForPeripheralsWithServices:AA02
-    const serviceFilter = getBgScanServiceFilter();
-
-    this.manager.startDeviceScan(
-      serviceFilter,
-      {allowDuplicates: true},
-      (error, device) => {
-        if (error || !device) {
-          return;
-        }
-        const model = this.parseAdvertisement(device);
-        if (model) {
-          this.delegate?.mk_bg_receiveDevice?.(model);
-        }
-      },
-    );
+  const permitted = await this.requestPermissions();
+  if (!permitted) {
+    console.log('[BGScan] ABORT: Bluetooth/Location permission not granted');
+    return;
   }
+  const ready = await this.ensureBluetoothReady();
+  if (!ready) {
+    console.log('[BGScan] ABORT: Bluetooth not PoweredOn');
+    return;
+  }
+  console.log('[BGScan] Bluetooth ready, starting scan...');
+
+  if (this.isScanning) {
+    this.manager.stopDeviceScan();
+  }
+  this.isScanning = true;
+  this.delegate?.mk_bg_startScan?.();
+
+  // iOS / Android 均过滤 AA02 Service Data（与 MKBGCentralManager.m 一致）
+  const serviceFilter = getBgScanServiceFilter();
+  console.log('[BGScan] scan filter=', serviceFilter?.join(',') ?? 'null');
+
+  this.manager.startDeviceScan(
+    serviceFilter,
+    Platform.OS === 'android'
+      ? { allowDuplicates: true, scanMode: ScanMode.LowLatency }
+      : { allowDuplicates: true },
+    (error, device) => {
+      if (error) {
+        console.log('[BGScan] scan callback ERROR:', error.message);
+        return;
+      }
+      if (!device) {
+        return;
+      }
+
+      // ============================================================
+      // 核心：直接打印所有包含 LW001 的设备
+      // ============================================================
+      const deviceName = (device.localName || device.name || '').toUpperCase();
+      if (deviceName.includes('LW001')) {
+        console.log('🎯🎯🎯 FOUND LW001 DEVICE! 🎯🎯🎯');
+        console.log('  name:', device.localName || device.name);
+        console.log('  id:', device.id);
+        console.log('  rssi:', device.rssi);
+        console.log('  serviceData:', JSON.stringify(device.serviceData, null, 2));
+        console.log('  manufacturerData:', device.manufacturerData);
+        if (device.rawScanRecord) {
+          const raw = base64ToBytes(device.rawScanRecord);
+          console.log('  rawScanRecord hex:', hexStringFromData(raw));
+        }
+        console.log('========================================');
+      }
+
+      // 原有统计逻辑
+      this.scanCallbackCount += 1;
+      this.scanUniqueIds.add(device.id);
+      if (device.serviceData && Object.keys(device.serviceData).length > 0) {
+        this.scanServiceDataCount += 1;
+      }
+
+      const incomingRaw = device.rawScanRecord
+        ? base64ToBytes(device.rawScanRecord)
+        : null;
+      const rawLen = incomingRaw?.length ?? 0;
+      this.scanMaxIncomingRawLen = Math.max(this.scanMaxIncomingRawLen, rawLen);
+      if (incomingRaw && rawHasBgSignatureBytes(incomingRaw)) {
+        this.scanBgSignatureRawHits += 1;
+        if (!this.scanBgSignatureLoggedIds.has(device.id)) {
+          this.scanBgSignatureLoggedIds.add(device.id);
+          console.log(
+            '[BGScan] BG signature in raw',
+            device.id,
+            `len=${rawLen}`,
+            `localName=${device.localName ?? '(none)'}`,
+            `head=${hexStringFromData(incomingRaw.subarray(0, Math.min(40, rawLen)))}`,
+          );
+        }
+      }
+
+      const merged = this.mergeDeviceScanRecord(device);
+      const mergedServiceData = this.mergeDeviceServiceData(device);
+      this.updateScanAa02Cache(device, merged, mergedServiceData);
+
+      if (merged?.length && scanRecordContainsAa02Marker(merged)) {
+        this.scanAa02RawMarkerIds.add(device.id);
+      }
+
+      if (isDefaultBgIBeaconDevice(device, merged)) {
+        this.scanIBeaconCount += 1;
+      }
+
+      if (deviceHasBgAdvertisementSignature(device, merged, mergedServiceData)) {
+        this.scanBgLikeCount += 1;
+      }
+      
+      const cachedName = this.scanNameCache.get(device.id) ?? null;
+      const displayName = getBgDeviceDisplayName(device, merged, cachedName);
+      const scanName = displayName.toUpperCase();
+      if (scanName.includes('LW001-BG') || scanName.includes('LW001')) {
+        this.scanLw001NameCount += 1;
+        this.scanNameCache.set(device.id, displayName);
+        logBgScanDebug(device, merged, 'LW001', cachedName ?? undefined, mergedServiceData);
+      }
+
+      if (this.scanCallbackCount === 1) {
+        console.log('[BGScan] first BLE device seen:', device.id, device.localName ?? device.name);
+      }
+      if (this.scanCallbackCount % 200 === 0) {
+        console.log(
+          `[BGScan] heartbeat: callbacks=${this.scanCallbackCount}`,
+          `uniqueDevices=${this.scanUniqueIds.size}`,
+          `iBeaconHits=${this.scanIBeaconCount}`,
+          `lw001NameHits=${this.scanLw001NameCount}`,
+          `withServiceData=${this.scanServiceDataCount}`,
+          `aa02Cached=${this.scanAa02CachedCount}`,
+          `aa02RawMarker=${this.scanAa02RawMarkerIds.size}`,
+          `bgLikeHits=${this.scanBgLikeCount}`,
+          `maxIncomingRawLen=${this.scanMaxIncomingRawLen}`,
+          `bgSignatureRawHits=${this.scanBgSignatureRawHits}`,
+        );
+      }
+
+      if (shouldLogBgScanDevice(device, merged, cachedName ?? undefined)) {
+        logBgScanDebug(device, merged, 'candidate', cachedName ?? undefined, mergedServiceData);
+      }
+
+      const model = this.parseAdvertisement(device);
+      if (model) {
+        this.delegate?.mk_bg_receiveDevice?.(model);
+      }
+    },
+  );
+
+    logBgScanOnce(
+      Platform.OS === 'android'
+        ? 'Scan started (Android). AA02 ServiceData filter + ble-plx patch'
+        : 'Scan started',
+    );
+}
 
   stopScan(): void {
     if (!this.isScanning) {
       return;
     }
     this.isScanning = false;
+    const summary = {
+      callbacks: this.scanCallbackCount,
+      uniqueDevices: this.scanUniqueIds.size,
+      iBeaconHits: this.scanIBeaconCount,
+      lw001NameHits: this.scanLw001NameCount,
+      aa02Cached: this.scanAa02CachedCount,
+      aa02RawMarker: this.scanAa02RawMarkerIds.size,
+      bgLikeHits: this.scanBgLikeCount,
+      maxIncomingRawLen: this.scanMaxIncomingRawLen,
+      bgSignatureRawHits: this.scanBgSignatureRawHits,
+    };
+    this.scanCallbackCount = 0;
     this.scanContentCache.clear();
+    this.scanRecordCache.clear();
+    this.scanNameCache.clear();
+    this.scanServiceDataCache.clear();
+    this.scanAa02Cache.clear();
+    this.scanAa02RawMarkerIds.clear();
+    this.scanBgSignatureLoggedIds.clear();
+    this.scanUniqueIds.clear();
+    resetBgScanDebugState();
+    console.log('[BGScan] stopScan');
+    if (summary.aa02Cached === 0 && summary.lw001NameHits === 0) {
+      const hint =
+        summary.callbacks === 0
+          ? '→ 无任何 BLE 回调：检查蓝牙/权限/定位是否开启'
+          : summary.bgLikeHits > 0
+            ? '→ 发现 BG 特征片段但未凑齐 AA02 11 字节，请延长扫描或靠近设备'
+          : summary.aa02RawMarker > 0
+            ? '→ 发现 AA02 片段但 payload 未凑齐 11 字节，请延长扫描或靠近设备'
+            : '→ LW001-BG 未出现在扫描结果中；请 BG 开机并靠近，用 nRF Connect 同机确认能看到 LW001-BG-XXXX';
+      console.log(
+        '[BGScan] 本次扫描未发现 LW001-BG：',
+        `callbacks=${summary.callbacks}`,
+        `uniqueDevices=${summary.uniqueDevices}`,
+        `iBeaconHits=${summary.iBeaconHits}`,
+        `bgLikeHits=${summary.bgLikeHits}`,
+        `bgSignatureRawHits=${summary.bgSignatureRawHits}`,
+        `maxIncomingRawLen=${summary.maxIncomingRawLen}`,
+        `aa02RawMarker=${summary.aa02RawMarker}`,
+        hint,
+      );
+    }
     this.manager.stopDeviceScan();
     this.delegate?.mk_bg_stopScan?.();
   }
@@ -528,8 +747,70 @@ class MKBGCentralManager {
     return pairs.join(':');
   }
 
+  private mergeDeviceScanRecord(device: Device): Uint8Array | null {
+    const incoming = device.rawScanRecord
+      ? base64ToBytes(device.rawScanRecord)
+      : null;
+    if (!incoming?.length) {
+      return this.scanRecordCache.get(device.id) ?? null;
+    }
+    const prev = this.scanRecordCache.get(device.id) ?? null;
+    const merged = mergeBleScanRecordBytes(prev, incoming);
+    this.scanRecordCache.set(device.id, merged);
+    return merged;
+  }
+
+  private mergeDeviceServiceData(device: Device): Record<string, unknown> | null {
+    const incoming = device.serviceData as Record<string, unknown> | null;
+    if (incoming && Object.keys(incoming).length > 0) {
+      const prev = this.scanServiceDataCache.get(device.id) ?? {};
+      this.scanServiceDataCache.set(device.id, {...prev, ...incoming});
+    }
+    const cached = this.scanServiceDataCache.get(device.id);
+    return cached && Object.keys(cached).length > 0 ? cached : null;
+  }
+
+  private getScanDeviceName(device: Device): string {
+    const merged = this.scanRecordCache.get(device.id) ?? null;
+    const cachedName = this.scanNameCache.get(device.id) ?? null;
+    const name = getBgDeviceDisplayName(device, merged, cachedName);
+    if (name) {
+      this.scanNameCache.set(device.id, name);
+    }
+    return name || this.scanNameCache.get(device.id) || '';
+  }
+
+  private updateScanAa02Cache(
+    device: Device,
+    merged: Uint8Array | null,
+    mergedServiceData: Record<string, unknown> | null,
+  ): void {
+    const bytes = extractAa02BytesFromScanPayload(
+      device,
+      merged,
+      undefined,
+      mergedServiceData,
+    );
+    if (bytes?.length === PROTOCOL.ADV_PAYLOAD_LEN) {
+      const prev = this.scanAa02Cache.get(device.id);
+      if (!prev) {
+        this.scanAa02CachedCount += 1;
+        console.log(
+          '[BGScan] cached AA02',
+          device.id,
+          hexStringFromData(bytes),
+        );
+      }
+      this.scanAa02Cache.set(device.id, bytes);
+    }
+  }
+
   private extractAdvContentHex(device: Device): string | null {
-    let content = extractBgServiceDataHex(device);
+    const merged = this.mergeDeviceScanRecord(device);
+    const mergedServiceData = this.mergeDeviceServiceData(device);
+    this.updateScanAa02Cache(device, merged, mergedServiceData);
+    const cached = this.scanAa02Cache.get(device.id) ?? null;
+    let content = extractBgServiceDataHex(device, merged, cached, mergedServiceData);
     if (content) {
       this.scanContentCache.set(device.id, content);
     } else {
@@ -544,22 +825,28 @@ class MKBGCentralManager {
       return null;
     }
 
+    const merged = this.scanRecordCache.get(device.id) ?? null;
     const content = this.extractAdvContentHex(device);
-    const deviceName = device.localName ?? device.name ?? '';
+    const deviceName = this.getScanDeviceName(device);
     if (!content) {
-      if (!hasBgServiceData(device)) {
-        return null;
+      const cachedName = this.scanNameCache.get(device.id) ?? null;
+      if (shouldLogBgScanDevice(device, merged, cachedName ?? undefined)) {
+        logBgScanDebug(device, merged, 'reject', cachedName ?? undefined);
       }
       return null;
     }
 
     const parsed = parseBgServiceDataHex(content);
     if (!parsed) {
+      console.log('[BGScan] parseBgServiceDataHex failed content=', content);
       return null;
     }
     if (!this.needCharging && parsed.deviceType === '21') {
+      logBgScanDebug(device, merged, 'skip-charging-only');
       return null;
     }
+
+    logBgScanSuccess(device, content, deviceName);
 
     return {
       id: device.id,
@@ -933,15 +1220,17 @@ class MKBGCentralManager {
           parsed.result,
         );
       }
-      // 忽略写入命令 echo（ed01 cmd len>1），只接受 1 字节结果应答 ed0103 01 01
-      if (!hex.startsWith('ed01') || hex.length < 10) {
-        this.receiveTimerCount = 0;
-        return;
-      }
-      const ackDataLen = parseInt(hex.substring(6, 8), 16);
-      if (ackDataLen !== 1) {
-        this.receiveTimerCount = 0;
-        return;
+      // ed01 配置：忽略长包 echo，只接受 1 字节结果应答；ee 分包不在此过滤
+      if (hex.startsWith('ed01')) {
+        if (hex.length < 10) {
+          this.receiveTimerCount = 0;
+          return;
+        }
+        const ackDataLen = parseInt(hex.substring(6, 8), 16);
+        if (ackDataLen !== 1) {
+          this.receiveTimerCount = 0;
+          return;
+        }
       }
     }
 
