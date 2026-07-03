@@ -2,7 +2,6 @@
 
 #import <CoreBluetooth/CoreBluetooth.h>
 #import <React/RCTBridge.h>
-#import "BlePlx.h"
 @import iOSDFULibrary;
 
 static NSString *const kDfuEventProgress = @"MKBGDfuProgress";
@@ -195,15 +194,31 @@ RCT_EXPORT_METHOD(cancelDFU)
   return nil;
 }
 
+// 🔥 修改：使用运行时反射获取 BlePlx 类，避免头文件依赖
 - (CBPeripheral *)connectedPeripheralFromBlePlx:(NSString *)deviceId
 {
   if (deviceId.length == 0 || self.bridge == nil) {
     return nil;
   }
-  BlePlx *blePlx = [self.bridge moduleForClass:[BlePlx class]];
+  
+  // 🔥 动态获取 BlePlx 类（支持不同版本的 ble-plx）
+  Class blePlxClass = NSClassFromString(@"BlePlx");
+  if (blePlxClass == nil) {
+    // 🔥 尝试其他可能的类名
+    blePlxClass = NSClassFromString(@"BleManager");
+  }
+  if (blePlxClass == nil) {
+    blePlxClass = NSClassFromString(@"BlePlxModule");
+  }
+  if (blePlxClass == nil) {
+    return nil;
+  }
+  
+  id blePlx = [self.bridge moduleForClass:blePlxClass];
   if (blePlx == nil) {
     return nil;
   }
+  
   id bleManager = nil;
   @try {
     bleManager = [blePlx valueForKey:@"manager"];

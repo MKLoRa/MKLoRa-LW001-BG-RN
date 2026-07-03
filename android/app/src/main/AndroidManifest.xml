@@ -1,14 +1,28 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+    
+    <!-- 🔥 移除 neverForLocation，或者用 tools:remove 去掉 -->
+    <uses-permission 
+        android:name="android.permission.BLUETOOTH_SCAN"
+        tools:remove="android:usesPermissionFlags" />
+    
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+
+    <!-- 添加 uses-feature 声明蓝牙功能 -->
+    <uses-feature
+        android:name="android.hardware.bluetooth"
+        android:required="true" />
+    <uses-feature
+        android:name="android.hardware.bluetooth_le"
+        android:required="true" />
 
     <application
       android:name=".MainApplication"
@@ -36,5 +50,11 @@
         android:exported="false"
         android:foregroundServiceType="connectedDevice"
         android:label="DFU" />
+      
+      <!-- 🔥 添加 react-native-ble-plx 需要的服务 -->
+      <service
+        android:name="com.polidea.reactnativeble.BleService"
+        android:foregroundServiceType="connectedDevice"
+        android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>
