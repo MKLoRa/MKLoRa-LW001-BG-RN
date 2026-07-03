@@ -21,7 +21,7 @@
     "buffer": "^6.0.3",
     "react": "19.2.3",
     "react-native": "0.85.3",
-    "react-native-ble-plx": "^3.5.1",
+    "react-native-ble-plx": "^2.0.3",
     "react-native-loading-spinner-overlay": "^3.0.1",
     "react-native-root-siblings": "^5.0.1",
     "react-native-root-toast": "^4.0.1",

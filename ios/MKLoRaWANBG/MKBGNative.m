@@ -2,7 +2,6 @@
 
 #import <CoreBluetooth/CoreBluetooth.h>
 #import <React/RCTBridge.h>
-#import "BlePlx.h"
 @import iOSDFULibrary;
 
 static NSString *const kDfuEventProgress = @"MKBGDfuProgress";
@@ -96,8 +95,14 @@ RCT_EXPORT_METHOD(startDFU : (NSString *)deviceId fileName : (NSString *)fileNam
 RCT_EXPORT_METHOD(cancelDFU)
 {
   dispatch_async(dispatch_get_main_queue(), ^{
-    [self.dfuController abort];
-    self.dfuController = nil;
+    // 🔥 修复：处理 abort 返回值
+    if (self.dfuController) {
+      BOOL aborted = [self.dfuController abort];
+      if (!aborted) {
+        NSLog(@"MKBGNative: DFU abort failed");
+      }
+      self.dfuController = nil;
+    }
     self.pendingDeviceId = nil;
     self.pendingFileName = nil;
   });
@@ -167,43 +172,24 @@ RCT_EXPORT_METHOD(cancelDFU)
   self.dfuController = [initiator startWithTarget:peripheral];
 }
 
-/// 对齐 MKADDFUModule：startWithTarget 使用应用侧已连接 peripheral（非独立 central 检索）
-- (CBPeripheral *)peripheralForDeviceId:(NSString *)deviceId
-{
-  CBPeripheral *fromBlePlx = [self connectedPeripheralFromBlePlx:deviceId];
-  if (fromBlePlx != nil) {
-    return fromBlePlx;
-  }
-
-  NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:deviceId];
-  if (uuid != nil) {
-    NSArray<CBPeripheral *> *known = [self.centralManager retrievePeripheralsWithIdentifiers:@[uuid]];
-    if (known.count > 0) {
-      return known.firstObject;
-    }
-  }
-
-  CBUUID *serviceUUID = [CBUUID UUIDWithString:@"0000AA00-0000-1000-8000-00805f9b34fb"];
-  NSArray<CBPeripheral *> *connected =
-    [self.centralManager retrieveConnectedPeripheralsWithServices:@[serviceUUID]];
-  NSString *target = deviceId.uppercaseString;
-  for (CBPeripheral *peripheral in connected) {
-    if ([peripheral.identifier.UUIDString.uppercaseString isEqualToString:target]) {
-      return peripheral;
-    }
-  }
-  return nil;
-}
-
+/// 🔥 修复：使用反射方式获取 BlePlx 模块，避免头文件依赖
 - (CBPeripheral *)connectedPeripheralFromBlePlx:(NSString *)deviceId
 {
   if (deviceId.length == 0 || self.bridge == nil) {
     return nil;
   }
-  BlePlx *blePlx = [self.bridge moduleForClass:[BlePlx class]];
+  
+  // 动态获取 BlePlx 类
+  Class blePlxClass = NSClassFromString(@"BlePlx");
+  if (blePlxClass == nil) {
+    return nil;
+  }
+  
+  id blePlx = [self.bridge moduleForClass:blePlxClass];
   if (blePlx == nil) {
     return nil;
   }
+  
   id bleManager = nil;
   @try {
     bleManager = [blePlx valueForKey:@"manager"];
@@ -258,6 +244,33 @@ RCT_EXPORT_METHOD(cancelDFU)
   return [cb isKindOfClass:[CBPeripheral class]] ? cb : nil;
 }
 
+- (CBPeripheral *)peripheralForDeviceId:(NSString *)deviceId
+{
+  CBPeripheral *fromBlePlx = [self connectedPeripheralFromBlePlx:deviceId];
+  if (fromBlePlx != nil) {
+    return fromBlePlx;
+  }
+
+  NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:deviceId];
+  if (uuid != nil) {
+    NSArray<CBPeripheral *> *known = [self.centralManager retrievePeripheralsWithIdentifiers:@[uuid]];
+    if (known.count > 0) {
+      return known.firstObject;
+    }
+  }
+
+  CBUUID *serviceUUID = [CBUUID UUIDWithString:@"0000AA00-0000-1000-8000-00805f9b34fb"];
+  NSArray<CBPeripheral *> *connected =
+    [self.centralManager retrieveConnectedPeripheralsWithServices:@[serviceUUID]];
+  NSString *target = deviceId.uppercaseString;
+  for (CBPeripheral *peripheral in connected) {
+    if ([peripheral.identifier.UUIDString.uppercaseString isEqualToString:target]) {
+      return peripheral;
+    }
+  }
+  return nil;
+}
+
 - (void)emitError:(NSString *)message
 {
   if (!self.hasListeners) {
@@ -299,7 +312,6 @@ RCT_EXPORT_METHOD(cancelDFU)
    currentSpeedBytesPerSecond:(double)currentSpeedBytesPerSecond
      avgSpeedBytesPerSecond:(double)avgSpeedBytesPerSecond
 {
-  // Nordic: progress 为当前 part 的 0–100%，part 从 1 开始
   float currentProgress = 0.f;
   if (totalParts > 0) {
     currentProgress =
